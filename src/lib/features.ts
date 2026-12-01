@@ -48,6 +48,7 @@ export type Feature =
   | 'ai_interview_prep_avanzato'
   | 'report_mensile_automatico'
   | 'multi_osservatore'
+  | 'note_club'
 
 const ALL: PlanTier[] = ['starter', 'pro', 'elite']
 const PRO_UP: PlanTier[] = ['pro', 'elite']
@@ -97,6 +98,7 @@ export const FEATURE_GATES: Record<Feature, PlanTier[]> = {
   ai_interview_prep_avanzato:   ELITE,
   report_mensile_automatico:    ELITE,
   multi_osservatore:            ELITE,
+  note_club:                    ELITE,
 }
 
 export function canAccess(feature: Feature, plan: PlanTier): boolean {

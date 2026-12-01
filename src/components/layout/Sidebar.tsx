@@ -127,6 +127,9 @@ const navConfig: Record<RuoloUtente, NavSezione[]> = {
       { label: 'Tesseramenti', href: '/dashboard/segretario/tesseramenti', icon: 'FileText' },
       { label: 'Certificati medici', href: '/dashboard/segretario/certificati', icon: 'Shield' },
     ]},
+    { titolo: 'Conoscenza del club', voci: [
+      { label: 'Note club', href: '/dashboard/segretario/note', icon: 'Clipboard', feature: 'note_club' },
+    ]},
     { titolo: 'Gare', voci: [
       { label: 'Disponibilità rosa', href: '/dashboard/segretario/disponibilita', icon: 'Check' },
       { label: 'Partite', href: '/dashboard/segretario/partite', icon: 'Trophy' },
