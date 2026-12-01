@@ -1153,12 +1153,15 @@ body::before {
     radial-gradient(420px 300px at 70% 45%, rgba(0,200,160,0.06), transparent 70%);
 }
 
-/* Pannelli in vetro: classi condivise */
+/* Pannelli in vetro: classi condivise.
+   Niente backdrop-filter qui: sono centinaia per pagina (griglie KPI, schede
+   mobile) e il blur in tempo reale su così tanti elementi è la causa dello
+   scatto/lag a scroll; il gradiente+bordo+ombra bastano per l'effetto vetro.
+   Il blur resta solo su chrome fisso (sidebar/topbar/notifiche/dropdown),
+   che è sempre 1-2 per pagina. */
 .card, .stat-card, .glass {
   position: relative;
   background: var(--glass);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
   border: 1px solid transparent;
   border-radius: 22px;
   box-shadow: var(--glass-shadow);
@@ -1202,7 +1205,6 @@ body::before {
   background: rgba(255,255,255,0.075);
   color: var(--white);
   border: 1px solid rgba(255,255,255,0.12);
-  -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
 }
 .btn-secondary:hover { background: rgba(255,255,255,0.13); }
 .btn-secondary:active { background: rgba(255,255,255,0.18); }
