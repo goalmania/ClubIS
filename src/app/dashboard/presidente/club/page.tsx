@@ -63,6 +63,8 @@ type Club = {
   // Piano
   piano_abbonamento: string | null
   abbonamento_scadenza: string | null
+  // Pagina pubblica
+  pagina_pubblica: boolean | null
 }
 
 const TABS = [
@@ -73,6 +75,7 @@ const TABS = [
   { key: 'legale',      label: 'Legale & Firma' },
   { key: 'social',      label: 'Social' },
   { key: 'sponsor',     label: 'Sponsor' },
+  { key: 'pubblica',    label: 'Pagina pubblica' },
   { key: 'piano',       label: 'Piano ClubIS' },
 ] as const
 
@@ -101,6 +104,9 @@ const CATEGORIA_CLUB = [
 ]
 
 const CATEGORIA_LABEL: Record<string, string> = Object.fromEntries(CATEGORIA_CLUB.map(c => [c.key, c.label]))
+
+// Snippet da incollare sul sito della società (link verso la pagina ClubIS).
+const BADGE_CLUBIS = '<a href="https://dmfootballservices.it/clubis" title="ClubIS, gestionale per società di calcio" style="display:inline-block;padding:6px 12px;border-radius:8px;background:#0a0a0a;color:#c8f000;font:600 13px system-ui,sans-serif;text-decoration:none">Gestito con ClubIS</a>'
 
 const PIANO_LABEL: Record<string, string> = { base: 'Base', pro: 'Pro', elite: 'Elite' }
 const PIANO_COLOR: Record<string, string> = { base: 'var(--gray)', pro: 'var(--accent)', elite: '#88aaff' }
@@ -733,6 +739,31 @@ export default function InfoClubPage() {
             )}
           </div>
         ))}
+
+        {/* ── TAB PAGINA PUBBLICA ── */}
+        {tab === 'pubblica' && (
+          <div>
+            <p style={{ fontSize: 13, color: 'var(--gray)', lineHeight: 1.6, marginBottom: 16 }}>
+              Se attivi la pagina pubblica, i moduli di iscrizione online della società mostrano e rendono trovabili su Google:
+              nome, logo, città e provincia, anno di fondazione, campi di allenamento (nome e indirizzo), categorie delle squadre attive,
+              email ufficiale e sito web. Non vengono mai pubblicati legale rappresentante, telefono, dati fiscali né dati di tesserati.
+              Se è spenta, la pagina mostra solo nome e modulo e non viene indicizzata.
+            </p>
+            {editing ? (
+              <label style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 13, color: 'var(--white)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={!!form.pagina_pubblica} onChange={e => setForm(p => ({ ...p, pagina_pubblica: e.target.checked }))} />
+                Pubblica i dati della società sulla pagina di iscrizione
+              </label>
+            ) : (
+              <ReadRow label="Pagina pubblica" value={club?.pagina_pubblica ? 'Attiva' : 'Spenta'} />
+            )}
+            <div style={{ marginTop: 28 }}>
+              <div style={{ fontSize: 12, color: 'var(--gray)', marginBottom: 6 }}>Badge per il sito della società — copia e incolla questo codice nel tuo sito</div>
+              <textarea className="input" readOnly rows={3} value={BADGE_CLUBIS} onFocus={e => e.currentTarget.select()} style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }} />
+              <button onClick={() => navigator.clipboard?.writeText(BADGE_CLUBIS)} className="btn btn-secondary btn-sm" style={{ marginTop: 8 }}>Copia codice</button>
+            </div>
+          </div>
+        )}
 
         {/* ── TAB PIANO CLUBIS ── */}
         {tab === 'piano' && (

@@ -23,7 +23,7 @@ interface Modulo {
 
 type Step = 1 | 2 | 3 | 4
 
-export default function FormIscrizionePublic({ modulo }: { modulo: Modulo }) {
+export default function FormIscrizionePublic({ modulo, children }: { modulo: Modulo; children?: React.ReactNode }) {
   const supabase = createClient()
   const [step, setStep] = useState<Step>(1)
   const [submitted, setSubmitted] = useState(false)
@@ -387,6 +387,7 @@ export default function FormIscrizionePublic({ modulo }: { modulo: Modulo }) {
       <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 12, marginTop: 20 }}>
         ClubIS — The Intelligence System · Dati protetti e trattati ai sensi del GDPR
       </p>
+      {children}
     </div>
   )
 }
