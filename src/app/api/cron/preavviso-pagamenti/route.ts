@@ -1,4 +1,5 @@
 import { createAdminClient } from '@/lib/supabase/admin'
+import { chiaveNotifica, inserisciNotifiche, notificheGiaCreate, righePerIds, tutteLeRighe } from '@/lib/supabase/batch'
 import { NextRequest, NextResponse } from 'next/server'
 
 // Questo endpoint viene chiamato da un job cron esterno (es. Vercel Cron, GitHub Actions).
@@ -26,7 +27,7 @@ export async function GET(req: NextRequest) {
   const limiteStr = limite.toISOString().split('T')[0]
 
   // 1. Trova quote in scadenza entro 5 giorni, non ancora pagate
-  const { data: rateGrezze, error: rateError } = await supabase
+  const { data: rateGrezze, error: rateError } = await tutteLeRighe((da, a) => supabase
     .from('quote_iscrizione')
     .select(`
       id,
@@ -41,6 +42,8 @@ export async function GET(req: NextRequest) {
     .gte('scadenza', oggiStr)
     .lte('scadenza', limiteStr)
     .neq('stato', 'pagato')
+    .order('id')
+    .range(da, a))
 
   if (rateError) {
     console.error('[preavviso-pagamenti] Errore query rate:', rateError.message)
@@ -54,11 +57,13 @@ export async function GET(req: NextRequest) {
   // Non ha senso ricordare la retta a chi è già in addebito automatico —
   // esclude i giocatori con un retta_abbonamenti attivo o in attesa.
   const giocatoreIds = Array.from(new Set(rateGrezze.map(r => r.giocatore_id).filter(Boolean)))
-  const { data: abbonamentiAttivi } = await supabase
+  const { data: abbonamentiAttivi } = await righePerIds(giocatoreIds, (blocco, da, a) => supabase
     .from('retta_abbonamenti')
-    .select('giocatore_id')
-    .in('giocatore_id', giocatoreIds)
+    .select('id, giocatore_id')
+    .in('giocatore_id', blocco)
     .in('stato', ['attivo', 'in_attesa'])
+    .order('id')
+    .range(da, a))
   const giocatoriInAutopay = new Set((abbonamentiAttivi ?? []).map(a => a.giocatore_id))
   const rate = rateGrezze.filter(r => !giocatoriInAutopay.has(r.giocatore_id))
 
@@ -76,15 +81,16 @@ export async function GET(req: NextRequest) {
 
   // Famiglie collegate ai giocatori in scadenza (auth_user_id → utenti.id),
   // per notificare anche loro, non solo lo staff.
-  const { data: famiglieGiocatori } = await supabase
+  const { data: famiglieGiocatori } = await righePerIds(giocatoreIds, (blocco, da, a) => supabase
     .from('famiglie')
-    .select('giocatore_id, auth_user_id')
-    .in('giocatore_id', giocatoreIds)
+    .select('id, giocatore_id, auth_user_id')
+    .in('giocatore_id', blocco)
+    .order('id')
+    .range(da, a))
 
   const authUserIds = Array.from(new Set((famiglieGiocatori ?? []).map(f => f.auth_user_id).filter(Boolean)))
-  const { data: utentiFamiglia } = authUserIds.length > 0
-    ? await supabase.from('utenti').select('id, auth_user_id').in('auth_user_id', authUserIds)
-    : { data: [] as { id: string; auth_user_id: string }[] }
+  const { data: utentiFamiglia } = await righePerIds(authUserIds, (blocco, da, a) =>
+    supabase.from('utenti').select('id, auth_user_id').in('auth_user_id', blocco).order('id').range(da, a))
 
   const utenteIdPerAuthUserId = new Map((utentiFamiglia ?? []).map(u => [u.auth_user_id, u.id]))
   const utenteIdsPerGiocatore = new Map<string, string[]>()
@@ -96,17 +102,25 @@ export async function GET(req: NextRequest) {
     utenteIdsPerGiocatore.set(f.giocatore_id, lista)
   }
 
+  // 3. Destinatari staff (segretari e presidenti) di tutti i club in una volta
+  const { data: staff } = await righePerIds(Object.keys(perClub), (blocco, da, a) => supabase
+    .from('utenti')
+    .select('id, club_id')
+    .in('club_id', blocco)
+    .in('ruolo', ['segretario', 'presidente'])
+    .order('id')
+    .range(da, a))
+
+  // Evita duplicati: notifiche già create per queste rate
+  const giaCreate = await notificheGiaCreate(supabase, 'quota_arretrata', rate.map(r => r.id as string))
+  if (!giaCreate) {
+    return NextResponse.json({ error: 'Lettura notifiche esistenti fallita' }, { status: 500 })
+  }
+
   let totaleNotifiche = 0
 
   for (const [clubId, rateClub] of Object.entries(perClub)) {
-    // 3. Trova destinatari: segretari e presidenti del club
-    const { data: destinatariStaff } = await supabase
-      .from('utenti')
-      .select('id')
-      .eq('club_id', clubId)
-      .in('ruolo', ['segretario', 'presidente'])
-
-    const destinatari = destinatariStaff ?? []
+    const destinatari = (staff ?? []).filter(u => u.club_id === clubId)
     if (destinatari.length === 0 && utenteIdsPerGiocatore.size === 0) continue
 
     // 4. Per ogni rata, crea una notifica per ogni destinatario
@@ -130,16 +144,7 @@ export async function GET(req: NextRequest) {
       const scadenzaFormattata = new Date(rata.scadenza as string).toLocaleDateString('it-IT')
 
       for (const dest of destinatari) {
-        // Evita duplicati: controlla se già esiste una notifica per questa rata
-        const { count } = await supabase
-          .from('notifiche_sistema')
-          .select('id', { count: 'exact', head: true })
-          .eq('club_id', clubId)
-          .eq('destinatario_id', dest.id as string)
-          .eq('tipo', 'quota_arretrata')
-          .eq('riferimento_id', rata.id as string)
-
-        if ((count ?? 0) > 0) continue
+        if (giaCreate.has(chiaveNotifica(dest.id as string, rata.id as string))) continue
 
         notificheDaInserire.push({
           club_id:         clubId,
@@ -155,15 +160,7 @@ export async function GET(req: NextRequest) {
       // 5. Notifica anche la famiglia collegata (se ha un account utenti)
       const destinatariFamiglia = utenteIdsPerGiocatore.get(rata.giocatore_id as string) ?? []
       for (const utenteId of destinatariFamiglia) {
-        const { count } = await supabase
-          .from('notifiche_sistema')
-          .select('id', { count: 'exact', head: true })
-          .eq('club_id', clubId)
-          .eq('destinatario_id', utenteId)
-          .eq('tipo', 'quota_arretrata')
-          .eq('riferimento_id', rata.id as string)
-
-        if ((count ?? 0) > 0) continue
+        if (giaCreate.has(chiaveNotifica(utenteId, rata.id as string))) continue
 
         notificheDaInserire.push({
           club_id:         clubId,
@@ -177,17 +174,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    if (notificheDaInserire.length > 0) {
-      const { error: insError } = await supabase
-        .from('notifiche_sistema')
-        .insert(notificheDaInserire)
-
-      if (insError) {
-        console.error(`[preavviso-pagamenti] Errore insert notifiche club ${clubId}:`, insError.message)
-      } else {
-        totaleNotifiche += notificheDaInserire.length
-      }
-    }
+    totaleNotifiche += await inserisciNotifiche(supabase, notificheDaInserire, `[preavviso-pagamenti] club ${clubId}`)
   }
 
   return NextResponse.json({

@@ -1,4 +1,5 @@
 import { createAdminClient } from '@/lib/supabase/admin'
+import { aBlocchi, chiaveNotifica, inserisciNotifiche, notificheGiaCreate, righePerIds, tutteLeRighe } from '@/lib/supabase/batch'
 
 // Controllo scadenze certificati medici e quote settore giovanile/scuola
 // calcio, con relative notifiche. Condiviso da:
@@ -21,20 +22,26 @@ function aggiungiGiorni(base: Date, giorni: number) {
 function dataStr(d: Date) {
   return d.toISOString().split('T')[0]
 }
+function raggruppa<T>(righe: T[], chiave: (r: T) => string) {
+  const mappa = new Map<string, T[]>()
+  for (const r of righe) mappa.set(chiave(r), [...(mappa.get(chiave(r)) ?? []), r])
+  return mappa
+}
 
 export async function controllaCertificatiInScadenza(db: AdminClient, opts: { clubId?: string } = {}) {
   const oggi = new Date()
   const limiteMin = dataStr(aggiungiGiorni(oggi, -GIORNI_RETROATTIVI_CERTIFICATI))
   const limiteMax = dataStr(aggiungiGiorni(oggi, GIORNI_PREAVVISO_CERTIFICATI))
 
-  let query = db
-    .from('certificati_medici')
-    .select('id, giocatore_id, club_id, tipo, data_scadenza, giocatori(nome, cognome)')
-    .gte('data_scadenza', limiteMin)
-    .lte('data_scadenza', limiteMax)
-  if (opts.clubId) query = query.eq('club_id', opts.clubId)
-
-  const { data: candidati, error } = await query
+  const { data: candidati, error } = await tutteLeRighe((da, a) => {
+    let query = db
+      .from('certificati_medici')
+      .select('id, giocatore_id, club_id, tipo, data_scadenza, giocatori(nome, cognome)')
+      .gte('data_scadenza', limiteMin)
+      .lte('data_scadenza', limiteMax)
+    if (opts.clubId) query = query.eq('club_id', opts.clubId)
+    return query.order('id').range(da, a)
+  })
 
   if (error) {
     console.error('[scadenze-check] Errore query certificati:', error.message)
@@ -44,11 +51,12 @@ export async function controllaCertificatiInScadenza(db: AdminClient, opts: { cl
 
   // Un certificato notifica solo se è quello più recente per quel giocatore
   // (evita di segnalare un certificato già superato da un rinnovo successivo).
-  const giocatoreIds = Array.from(new Set(candidati.map(c => c.giocatore_id)))
-  const { data: tuttiCertGiocatori } = await db
-    .from('certificati_medici')
-    .select('giocatore_id, data_scadenza')
-    .in('giocatore_id', giocatoreIds)
+  const { data: tuttiCertGiocatori } = await righePerIds(candidati.map(c => c.giocatore_id), (blocco, da, a) =>
+    db.from('certificati_medici')
+      .select('id, giocatore_id, data_scadenza')
+      .in('giocatore_id', blocco)
+      .order('id')
+      .range(da, a))
 
   const maxScadenzaPerGiocatore = new Map<string, string>()
   for (const c of tuttiCertGiocatori ?? []) {
@@ -59,30 +67,28 @@ export async function controllaCertificatiInScadenza(db: AdminClient, opts: { cl
   const daNotificare = candidati.filter(c => maxScadenzaPerGiocatore.get(c.giocatore_id) === c.data_scadenza)
   if (daNotificare.length === 0) return { notifiche_create: 0 }
 
-  let totale = 0
+  const { data: staff } = await righePerIds(daNotificare.map(c => c.club_id), (blocco, da, a) =>
+    db.from('utenti')
+      .select('id, ruolo, club_id')
+      .in('club_id', blocco)
+      .in('ruolo', ['segretario', 'medico'])
+      .order('id')
+      .range(da, a))
+  const staffPerClub = raggruppa(staff ?? [], u => u.club_id as string)
+
+  const giaCreate = await notificheGiaCreate(db, 'scadenza_certificato', daNotificare.map(c => c.id))
+  if (!giaCreate) return { errore: 'lettura notifiche esistenti fallita' }
+
+  const nuove: Record<string, unknown>[] = []
   for (const cert of daNotificare) {
     const giocatore = (cert.giocatori as unknown) as { nome: string; cognome: string } | null
     const nomeGiocatore = giocatore ? `${giocatore.nome} ${giocatore.cognome}` : 'Giocatore'
     const scaduto = cert.data_scadenza < dataStr(oggi)
     const dataFormattata = new Date(cert.data_scadenza).toLocaleDateString('it-IT')
 
-    const { data: destinatari } = await db
-      .from('utenti')
-      .select('id, ruolo')
-      .eq('club_id', cert.club_id)
-      .in('ruolo', ['segretario', 'medico'])
-
-    for (const dest of destinatari ?? []) {
-      const { count } = await db
-        .from('notifiche_sistema')
-        .select('id', { count: 'exact', head: true })
-        .eq('destinatario_id', dest.id)
-        .eq('tipo', 'scadenza_certificato')
-        .eq('riferimento_id', cert.id)
-
-      if ((count ?? 0) > 0) continue
-
-      const { error: insErr } = await db.from('notifiche_sistema').insert({
+    for (const dest of staffPerClub.get(cert.club_id) ?? []) {
+      if (giaCreate.has(chiaveNotifica(dest.id, cert.id))) continue
+      nuove.push({
         club_id: cert.club_id,
         destinatario_id: dest.id,
         ruolo_destinatario: dest.ruolo,
@@ -95,11 +101,10 @@ export async function controllaCertificatiInScadenza(db: AdminClient, opts: { cl
         azione_url: '/dashboard/segretario/certificati',
         letta: false,
       })
-      if (insErr) console.error('[scadenze-check] Errore insert notifica certificato:', insErr.message)
-      else totale++
     }
   }
 
+  const totale = await inserisciNotifiche(db, nuove, '[scadenze-check] certificati')
   return { notifiche_create: totale, certificati_trovati: daNotificare.length }
 }
 
@@ -112,15 +117,16 @@ export async function controllaQuoteGiovaniliInScadenza(db: AdminClient, opts: {
   // 10 cade entro la finestra di preavviso.
   const limiteMax = dataStr(aggiungiGiorni(oggi, GIORNI_PREAVVISO_QUOTE + 31))
 
-  let query = db
-    .from('quote_giovanili')
-    .select('id, club_id, giocatore_id, famiglia_id, importo_mensile, mese_competenza, stato, giocatori(nome, cognome)')
-    .in('stato', ['da_pagare', 'in_ritardo'])
-    .gte('mese_competenza', limiteMin)
-    .lte('mese_competenza', limiteMax)
-  if (opts.clubId) query = query.eq('club_id', opts.clubId)
-
-  const { data: candidate, error } = await query
+  const { data: candidate, error } = await tutteLeRighe((da, a) => {
+    let query = db
+      .from('quote_giovanili')
+      .select('id, club_id, giocatore_id, famiglia_id, importo_mensile, mese_competenza, stato, giocatori(nome, cognome)')
+      .in('stato', ['da_pagare', 'in_ritardo'])
+      .gte('mese_competenza', limiteMin)
+      .lte('mese_competenza', limiteMax)
+    if (opts.clubId) query = query.eq('club_id', opts.clubId)
+    return query.order('id').range(da, a)
+  })
 
   if (error) {
     console.error('[scadenze-check] Errore query quote_giovanili:', error.message)
@@ -131,17 +137,32 @@ export async function controllaQuoteGiovaniliInScadenza(db: AdminClient, opts: {
   const oggiStrVal = dataStr(oggi)
   const preavvisoLimite = dataStr(aggiungiGiorni(oggi, GIORNI_PREAVVISO_QUOTE))
 
-  let totale = 0
+  // Fuori dalla finestra utile: né in preavviso né ancora scaduta.
+  const nellaFinestra = candidate
+    .map(quota => {
+      const scadenza = new Date(quota.mese_competenza)
+      scadenza.setDate(10)
+      return { quota, scadenza, scadenzaStr: dataStr(scadenza) }
+    })
+    .filter(q => q.scadenzaStr <= preavvisoLimite)
+  if (nellaFinestra.length === 0) return { notifiche_create: 0, quote_trovate: candidate.length, marcate_in_ritardo: 0 }
+
+  const { data: segretari } = await righePerIds(nellaFinestra.map(q => q.quota.club_id), (blocco, da, a) =>
+    db.from('utenti')
+      .select('id, club_id')
+      .in('club_id', blocco)
+      .eq('ruolo', 'segretario')
+      .order('id')
+      .range(da, a))
+  const segretariPerClub = raggruppa(segretari ?? [], s => s.club_id as string)
+
+  const giaCreate = await notificheGiaCreate(db, 'quota_arretrata', nellaFinestra.map(q => q.quota.id))
+  if (!giaCreate) return { errore: 'lettura notifiche esistenti fallita' }
+
+  const nuove: Record<string, unknown>[] = []
   const daAggiornareInRitardo: string[] = []
 
-  for (const quota of candidate) {
-    const scadenza = new Date(quota.mese_competenza)
-    scadenza.setDate(10)
-    const scadenzaStr = dataStr(scadenza)
-
-    // Fuori dalla finestra utile: né in preavviso né ancora scaduta.
-    if (scadenzaStr > preavvisoLimite) continue
-
+  for (const { quota, scadenza, scadenzaStr } of nellaFinestra) {
     if (scadenzaStr < oggiStrVal && quota.stato === 'da_pagare') {
       daAggiornareInRitardo.push(quota.id)
     }
@@ -154,27 +175,13 @@ export async function controllaQuoteGiovaniliInScadenza(db: AdminClient, opts: {
 
     const destinatari: { id: string; ruolo: string; azione_url: string }[] = []
     if (quota.famiglia_id) destinatari.push({ id: quota.famiglia_id, ruolo: 'famiglia', azione_url: '/dashboard/famiglia/pagamenti' })
-
-    const { data: segretari } = await db
-      .from('utenti')
-      .select('id')
-      .eq('club_id', quota.club_id)
-      .eq('ruolo', 'segretario')
-    for (const s of segretari ?? []) {
+    for (const s of segretariPerClub.get(quota.club_id) ?? []) {
       destinatari.push({ id: s.id, ruolo: 'segretario', azione_url: '/dashboard/segretario/settore-giovanile' })
     }
 
     for (const dest of destinatari) {
-      const { count } = await db
-        .from('notifiche_sistema')
-        .select('id', { count: 'exact', head: true })
-        .eq('destinatario_id', dest.id)
-        .eq('tipo', 'quota_arretrata')
-        .eq('riferimento_id', quota.id)
-
-      if ((count ?? 0) > 0) continue
-
-      const { error: insErr } = await db.from('notifiche_sistema').insert({
+      if (giaCreate.has(chiaveNotifica(dest.id, quota.id))) continue
+      nuove.push({
         club_id: quota.club_id,
         destinatario_id: dest.id,
         ruolo_destinatario: dest.ruolo,
@@ -187,13 +194,13 @@ export async function controllaQuoteGiovaniliInScadenza(db: AdminClient, opts: {
         azione_url: dest.azione_url,
         letta: false,
       })
-      if (insErr) console.error('[scadenze-check] Errore insert notifica quota:', insErr.message)
-      else totale++
     }
   }
 
-  if (daAggiornareInRitardo.length > 0) {
-    await db.from('quote_giovanili').update({ stato: 'in_ritardo', updated_at: new Date().toISOString() }).in('id', daAggiornareInRitardo)
+  const totale = await inserisciNotifiche(db, nuove, '[scadenze-check] quote')
+
+  for (const blocco of aBlocchi(daAggiornareInRitardo)) {
+    await db.from('quote_giovanili').update({ stato: 'in_ritardo', updated_at: new Date().toISOString() }).in('id', blocco)
   }
 
   return { notifiche_create: totale, quote_trovate: candidate.length, marcate_in_ritardo: daAggiornareInRitardo.length }
